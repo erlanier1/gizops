@@ -1,8 +1,9 @@
+import { parseInvoiceCc } from '@/lib/invoice-recipients';
 import { getCurrentProfile, isSuperAdmin } from '@/lib/api-auth';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { sendCustomerInvoiceEmail } from '@/lib/invoice-email';
 
-const invoiceFields = 'id, invoice_number, customer_name, customer_email, event_date, guest_count, event_location, service_type, description, subtotal, discount_amount, sales_tax_rate, sales_tax_amount, amount, credit_card_fee, deposit_amount, amount_paid, currency, due_date, provider, provider_reference, payment_url, status, notes, emailed_at, created_at';
+const invoiceFields = 'id, invoice_number, customer_name, customer_email, cc_emails, event_date, guest_count, event_location, service_type, description, subtotal, discount_amount, sales_tax_rate, sales_tax_amount, amount, credit_card_fee, deposit_amount, amount_paid, currency, due_date, provider, provider_reference, payment_url, status, notes, emailed_at, created_at';
 const paymentMethods = ['credit_card', 'cash_app', 'zelle', 'corporate_check'];
 
 export async function POST(req) {
@@ -14,6 +15,7 @@ export async function POST(req) {
     }
 
     const body = await req.json();
+    if (Object.prototype.hasOwnProperty.call(body, 'cc_emails')) body.cc_emails = parseInvoiceCc(body.cc_emails, body.customer_email || '');
     if (!body.account_id || (!isSuperAdmin(profile) && profile.account_id !== body.account_id)) {
       return Response.json({ error: 'You cannot create invoices for this workspace.' }, { status: 403 });
     }
@@ -47,6 +49,6 @@ export async function POST(req) {
     }
   } catch (error) {
     console.error('Invoice save error:', error);
-    return Response.json({ error: error.message || 'Invoice could not be saved.' }, { status: 500 });
+    return Response.json({ error: error.message || 'Invoice could not be saved.' }, { status: error.status || 500 });
   }
 }

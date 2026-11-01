@@ -157,3 +157,5 @@ using (
       )
   )
 );
+
+alter table public.invoices add column if not exists cc_emails text[] not null default '{}';
