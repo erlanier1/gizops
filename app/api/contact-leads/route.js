@@ -201,7 +201,7 @@ function normalizeLeadPayload(body, req) {
 
 async function notifyBusiness({ business, lead }) {
   const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.CONTACT_FROM_EMAIL;
+  const from = process.env.CONTACT_FROM_EMAIL || business.invoice_from_email;
   const to = business.contact_email || process.env.ALERT_EMAIL;
 
   if (!apiKey || !from || !to) {
@@ -209,9 +209,10 @@ async function notifyBusiness({ business, lead }) {
   }
 
   const resend = new Resend(apiKey);
-  await resend.emails.send({
+  const { error } = await resend.emails.send({
     from,
     to,
+    replyTo: lead.email,
     subject: `New website contact: ${lead.contact_name}`,
     text: [
       `New website contact for ${business.business_name}`,
@@ -225,6 +226,8 @@ async function notifyBusiness({ business, lead }) {
       lead.message || 'No message provided.',
     ].join('\n'),
   });
+
+  if (error) throw new Error(error.message || 'Lead notification email could not be sent.');
 
   return { sent: true, reason: null };
 }
@@ -270,7 +273,7 @@ async function saveLead(body, req) {
 
   const { data: account, error: accountError } = await supabaseAdmin
     .from('accounts')
-    .select('id, is_active, business_profiles ( business_name, contact_email )')
+    .select('id, is_active, business_profiles ( business_name, contact_email, invoice_from_email )')
     .eq('slug', accountSlug)
     .single();
 
