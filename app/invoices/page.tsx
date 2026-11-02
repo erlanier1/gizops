@@ -355,7 +355,14 @@ export default function InvoicesPage() {
           <div className="grid gap-4 md:grid-cols-2">
             <label className="text-xs font-medium text-mist">Customer name<input required className={`${inputClass} mt-1.5`} value={form.customerName} onChange={event => setForm({ ...form, customerName: event.target.value })} /></label>
             <label className="text-xs font-medium text-mist">Customer email<input type="email" className={`${inputClass} mt-1.5`} value={form.customerEmail} onChange={event => setForm({ ...form, customerEmail: event.target.value })} /></label>
-            <label className="text-xs font-medium text-mist md:col-span-2">CC (optional)<input className={inputClass} value={form.ccEmails} onChange={event => setForm({ ...form, ccEmails: event.target.value })} placeholder="name@example.com, accounts@example.com" /><span className="mt-1 block">Separate addresses with commas or semicolons. CC recipients are visible to everyone on the email.</span></label>
+            <div className="md:col-span-2">
+              <CustomerPicker accountId={selectedAccountId} purpose="cc" onSelect={contact => setForm(previous => {
+                const addresses = previous.ccEmails.split(/[,;]/).map(value => value.trim()).filter(Boolean);
+                if (!addresses.some(address => address.toLowerCase() === contact.email.toLowerCase())) addresses.push(contact.email);
+                return { ...previous, ccEmails: addresses.join(', ') };
+              })} />
+              <label className="text-xs font-medium text-mist">CC (optional)<input className={inputClass} value={form.ccEmails} onChange={event => setForm({ ...form, ccEmails: event.target.value })} placeholder="name@example.com, accounts@example.com" /><span className="mt-1 block">Separate addresses with commas or semicolons. CC recipients are visible to everyone on the email.</span></label>
+            </div>
             <label className="text-xs font-medium text-mist">Event date<input type="date" className={`${inputClass} mt-1.5`} value={form.eventDate} onChange={event => setForm({ ...form, eventDate: event.target.value })} /></label>
             <label className="text-xs font-medium text-mist">Guest count<input min="1" step="1" type="number" className={`${inputClass} mt-1.5`} value={form.guestCount} onChange={event => setForm({ ...form, guestCount: event.target.value })} placeholder="Number of guests" /></label>
             <label className="text-xs font-medium text-mist">Event location<input className={`${inputClass} mt-1.5`} value={form.eventLocation} onChange={event => setForm({ ...form, eventLocation: event.target.value })} placeholder="Venue or full address" /></label>

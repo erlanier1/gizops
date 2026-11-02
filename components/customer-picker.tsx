@@ -5,7 +5,7 @@ import { createClientComponentClient } from '@supabase/auth-helpers-nextjs';
 
 type Contact = { name: string; email: string };
 
-export function CustomerPicker({ accountId, onSelect }: { accountId: string; onSelect: (contact: Contact) => void }) {
+export function CustomerPicker({ accountId, onSelect, purpose = 'customer' }: { accountId: string; onSelect: (contact: Contact) => void; purpose?: 'customer' | 'cc' }) {
   const supabase = useMemo(() => createClientComponentClient(), []);
   const [result, setResult] = useState<{ accountId: string; contacts: Contact[]; error: boolean } | null>(null);
   const [query, setQuery] = useState('');
@@ -42,17 +42,17 @@ export function CustomerPicker({ accountId, onSelect }: { accountId: string; onS
   }, [accountId, supabase]);
 
   const current = result?.accountId === accountId ? result : null;
-  const contacts = current?.contacts ?? [];
+  const contacts = (current?.contacts ?? []).filter(contact => purpose !== 'cc' || !!contact.email);
   const matches = contacts.filter(contact => `${contact.name} ${contact.email}`.toLowerCase().includes(query.toLowerCase()));
   const inputClass = 'mt-1.5 w-full rounded-lg border border-line bg-coal px-3 py-2.5 text-sm text-cream';
   return (
     <div className="mb-4 rounded-lg border border-line p-3">
-      <label className="block text-xs font-medium text-mist">Find a repeat customer
+      <label className="block text-xs font-medium text-mist">{purpose === 'cc' ? 'Find a CC recipient' : 'Find a repeat customer'}
         <input type="search" value={query} onChange={event => setQuery(event.target.value)} placeholder="Search saved names or email addresses" className={inputClass} />
       </label>
-      <label className="mt-3 block text-xs font-medium text-mist">Use saved customer
+      <label className="mt-3 block text-xs font-medium text-mist">{purpose === 'cc' ? 'Add saved contact to CC' : 'Use saved customer'}
         <select value="" disabled={!current} className={inputClass} onChange={event => { const contact = matches[Number(event.target.value)]; if (contact) onSelect(contact); }}>
-          <option value="">{!current ? 'Loading customers.' : 'Choose a customer to fill in their details'}</option>
+          <option value="">{!current ? 'Loading customers.' : purpose === 'cc' ? 'Choose a contact to add their email to CC' : 'Choose a customer to fill in their details'}</option>
           {matches.map((contact, index) => <option key={`${contact.name}\u0000${contact.email}`} value={index}>{contact.name}{contact.email ? ` - ${contact.email}` : ''}</option>)}
         </select>
       </label>
@@ -62,4 +62,3 @@ export function CustomerPicker({ accountId, onSelect }: { accountId: string; onS
     </div>
   );
 }
-
