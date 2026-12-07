@@ -201,7 +201,7 @@ function normalizeLeadPayload(body, req) {
 
 async function notifyBusiness({ business, lead }) {
   const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.CONTACT_FROM_EMAIL || business.invoice_from_email || business.lead_notification_email;
+  const from = process.env.CONTACT_FROM_EMAIL || business.invoice_from_email || 'GizOps <notifications@updates.gizops.com>';
   const to = business.lead_notification_email || business.contact_email || process.env.ALERT_EMAIL;
 
   if (!apiKey) return { sent: false, reason: 'The email provider is not configured.' };
