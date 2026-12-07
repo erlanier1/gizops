@@ -202,7 +202,7 @@ function normalizeLeadPayload(body, req) {
 async function notifyBusiness({ business, lead }) {
   const apiKey = process.env.RESEND_API_KEY;
   const from = process.env.CONTACT_FROM_EMAIL || business.invoice_from_email;
-  const to = business.contact_email || process.env.ALERT_EMAIL;
+  const to = business.lead_notification_email || business.contact_email || process.env.ALERT_EMAIL;
 
   if (!apiKey || !from || !to) {
     return { sent: false, reason: 'Email notification is not configured.' };
@@ -273,7 +273,7 @@ async function saveLead(body, req) {
 
   const { data: account, error: accountError } = await supabaseAdmin
     .from('accounts')
-    .select('id, is_active, business_profiles ( business_name, contact_email, invoice_from_email )')
+    .select('id, is_active, business_profiles ( business_name, contact_email, invoice_from_email, lead_notification_email )')
     .eq('slug', accountSlug)
     .single();
 
@@ -377,7 +377,7 @@ async function saveLead(body, req) {
   const business = (Array.isArray(relatedBusiness) ? relatedBusiness[0] : relatedBusiness) ?? {};
   let emailNotification = { sent: false, reason: 'No business contact email found.' };
 
-  if (business.contact_email || process.env.ALERT_EMAIL) {
+  if (business.lead_notification_email || business.contact_email || process.env.ALERT_EMAIL) {
     try {
       emailNotification = await notifyBusiness({ business, lead });
     } catch (error) {
