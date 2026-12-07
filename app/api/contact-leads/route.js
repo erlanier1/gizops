@@ -201,12 +201,11 @@ function normalizeLeadPayload(body, req) {
 
 async function notifyBusiness({ business, lead }) {
   const apiKey = process.env.RESEND_API_KEY;
-  const from = process.env.CONTACT_FROM_EMAIL || business.invoice_from_email;
+  const from = process.env.CONTACT_FROM_EMAIL || business.invoice_from_email || business.lead_notification_email;
   const to = business.lead_notification_email || business.contact_email || process.env.ALERT_EMAIL;
 
-  if (!apiKey || !from || !to) {
-    return { sent: false, reason: 'Email notification is not configured.' };
-  }
+  if (!apiKey) return { sent: false, reason: 'The email provider is not configured.' };
+  if (!from || !to) return { sent: false, reason: 'The notification sender or recipient is not configured.' };
 
   const resend = new Resend(apiKey);
   const { error } = await resend.emails.send({

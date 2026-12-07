@@ -18,6 +18,7 @@ function request(overrides={}) {return new Request('https://www.gizops.com/api/c
 async function main(){
  let response=await mod.exports.POST(request({lead_notification_email:'attacker@example.com'})); let result=await response.json();
  assert.equal(response.status,200);assert.equal(result.emailNotification.sent,true);assert.equal(saved.account_id,'acire-id');assert.equal(saved.source,'website');assert.equal(sent.to,'info@acireinnovationsinc.com');assert.equal(sent.replyTo,'visitor@example.com');
+ delete process.env.CONTACT_FROM_EMAIL;await mod.exports.POST(request());assert.equal(sent.from,'info@acireinnovationsinc.com');
  saved=null;sent=null;duplicate=true;response=await mod.exports.POST(request());assert.equal((await response.json()).duplicate,true);assert.equal(saved,null);assert.equal(sent,null);
  duplicate=false;emailFailure=true;result=await(await mod.exports.POST(request())).json();assert.equal(result.success,true);assert.equal(result.emailNotification.sent,false);assert.ok(saved);
  saved=null;emailFailure=false;response=await mod.exports.POST(request({email:'invalid'}));assert.equal(response.status,400);assert.equal(saved,null);
