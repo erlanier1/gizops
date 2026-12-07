@@ -8,6 +8,7 @@ type ScopedAccount = {
   id: string;
   name: string;
   slug: string;
+  industry: string;
   is_active: boolean;
 };
 
@@ -62,7 +63,7 @@ export function AccountScopeProvider({ children }: { children: React.ReactNode }
       }
       const { data: assignedAccount } = await supabase
         .from('accounts')
-        .select('id, name, slug, is_active')
+        .select('id, name, slug, industry, is_active')
         .eq('id', accountId)
         .maybeSingle();
       setAccounts(assignedAccount ? [assignedAccount as ScopedAccount] : []);
@@ -73,7 +74,7 @@ export function AccountScopeProvider({ children }: { children: React.ReactNode }
 
     const { data, error } = await supabase
       .from('accounts')
-      .select('id, name, slug, is_active')
+      .select('id, name, slug, industry, is_active')
       .order('name', { ascending: true });
 
     if (error) {

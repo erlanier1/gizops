@@ -16,6 +16,7 @@ import {
   BadgeDollarSign, ContactRound,
 } from 'lucide-react';
 import Link from 'next/link';
+import { formatInvoiceNumber } from '@/lib/invoice-number';
 import { useAccountScope } from '@/lib/account-scope';
 import { ManagerClockCard } from '@/components/manager-clock-card';
 
@@ -90,7 +91,7 @@ function DashboardContent() {
         scoped(supabase.from('documents').select('id')),
         scoped(supabase.from('meal_prep_clients').select('id, client_name, delivery_address, delivery_window, meals_per_week, start_date, status').eq('status', 'active')),
         scoped(supabase.from('inventory_items').select('id, item_name, quantity_on_hand, par_level, unit').gt('par_level', 0)),
-        scoped(supabase.from('invoices').select('id, invoice_number, customer_name, amount, amount_paid, due_date, event_date, status').neq('status', 'void')),
+        scoped(supabase.from('invoices').select('id, invoice_reference, invoice_number, customer_name, amount, amount_paid, due_date, event_date, status').neq('status', 'void')),
         scoped(supabase.from('contact_leads').select('id, contact_name, email, service_interest, status, created_at').order('created_at', { ascending: false }).limit(8)),
       ]);
 
@@ -198,6 +199,7 @@ function DashboardContent() {
               </span>
             )}
             <ManagerAndAbove>
+              <Link href="/invoices?create=1" className="flex items-center gap-1.5 rounded-lg bg-ember px-3 py-2 text-xs font-medium text-white hover:bg-ember-dark"><Plus className="h-3.5 w-3.5" /> Create Invoice</Link>
               <button
                 onClick={() => setPermitOpen(true)}
                 className="flex items-center gap-1.5 rounded-lg border border-line px-3 py-2 text-xs font-medium text-mist hover:bg-hover hover:text-cream transition-colors"
@@ -373,7 +375,7 @@ function DashboardContent() {
           <div className="mb-6 grid grid-cols-1 gap-6 lg:grid-cols-2">
             <div className="rounded-xl border border-line bg-smoke p-5">
               <div className="mb-4 flex items-center justify-between"><h2 className="flex items-center gap-2 text-sm font-semibold text-cream"><BadgeDollarSign className="h-4 w-4 text-ember" />Open Invoices</h2><Link href="/invoices" className="text-xs text-mist hover:text-cream">View all →</Link></div>
-              {loading ? <Spinner /> : data.openInvoices.length === 0 ? <div className="flex items-center gap-3 rounded-lg border border-green-800/40 bg-green-900/20 px-4 py-3"><CheckCircle2 className="h-4 w-4 text-green-400" /><p className="text-sm text-green-400">No open invoice balances.</p></div> : <div className="space-y-2">{data.openInvoices.map((invoice: any) => { const balance = Number(invoice.amount) - Number(invoice.amount_paid || 0); const overdue = invoice.due_date && invoice.due_date < new Date().toISOString().slice(0, 10); return <Link href="/invoices" key={invoice.id} className="flex items-center justify-between rounded-lg border border-line bg-coal px-4 py-3 hover:bg-hover"><div><p className="text-sm font-medium text-cream">INV-{String(invoice.invoice_number).padStart(6, '0')} · {invoice.customer_name}</p><p className={`mt-0.5 text-xs ${overdue ? 'text-red-400' : 'text-mist'}`}>{invoice.due_date ? `${overdue ? 'Overdue' : 'Due'} ${fmtDate(invoice.due_date)}` : 'No due date'}{invoice.event_date ? ` · Event ${fmtDate(invoice.event_date)}` : ''}</p></div><p className="text-sm font-bold text-amber-400">${balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p></Link>; })}</div>}
+              {loading ? <Spinner /> : data.openInvoices.length === 0 ? <div className="flex items-center gap-3 rounded-lg border border-green-800/40 bg-green-900/20 px-4 py-3"><CheckCircle2 className="h-4 w-4 text-green-400" /><p className="text-sm text-green-400">No open invoice balances.</p></div> : <div className="space-y-2">{data.openInvoices.map((invoice: any) => { const balance = Number(invoice.amount) - Number(invoice.amount_paid || 0); const overdue = invoice.due_date && invoice.due_date < new Date().toISOString().slice(0, 10); return <Link href="/invoices" key={invoice.id} className="flex items-center justify-between rounded-lg border border-line bg-coal px-4 py-3 hover:bg-hover"><div><p className="text-sm font-medium text-cream">{formatInvoiceNumber(invoice)} · {invoice.customer_name}</p><p className={`mt-0.5 text-xs ${overdue ? 'text-red-400' : 'text-mist'}`}>{invoice.due_date ? `${overdue ? 'Overdue' : 'Due'} ${fmtDate(invoice.due_date)}` : 'No due date'}{invoice.event_date ? ` · Event ${fmtDate(invoice.event_date)}` : ''}</p></div><p className="text-sm font-bold text-amber-400">${balance.toLocaleString(undefined, { minimumFractionDigits: 2, maximumFractionDigits: 2 })}</p></Link>; })}</div>}
             </div>
             <div className="rounded-xl border border-line bg-smoke p-5">
               <div className="mb-4 flex items-center justify-between"><h2 className="flex items-center gap-2 text-sm font-semibold text-cream"><ContactRound className="h-4 w-4 text-ember" />Recent Leads</h2><Link href="/contacts" className="text-xs text-mist hover:text-cream">View all →</Link></div>

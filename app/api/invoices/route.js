@@ -3,7 +3,7 @@ import { getCurrentProfile, isSuperAdmin } from '@/lib/api-auth';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 import { sendCustomerInvoiceEmail } from '@/lib/invoice-email';
 
-const invoiceFields = 'id, invoice_number, customer_name, customer_email, cc_emails, event_date, guest_count, event_location, service_type, description, subtotal, discount_amount, sales_tax_rate, sales_tax_amount, amount, credit_card_fee, deposit_amount, amount_paid, currency, due_date, provider, provider_reference, payment_url, status, notes, emailed_at, created_at';
+const invoiceFields = 'id, invoice_reference, invoice_number, customer_name, customer_email, cc_emails, event_date, guest_count, event_location, service_type, description, subtotal, discount_amount, sales_tax_rate, sales_tax_amount, amount, credit_card_fee, deposit_amount, amount_paid, currency, due_date, provider, provider_reference, payment_url, status, notes, emailed_at, created_at';
 const paymentMethods = ['credit_card', 'cash_app', 'zelle', 'corporate_check'];
 
 export async function POST(req) {
@@ -20,12 +20,17 @@ export async function POST(req) {
       return Response.json({ error: 'You cannot create invoices for this workspace.' }, { status: 403 });
     }
     if (!body.customer_name || !body.description || !paymentMethods.includes(body.provider)) {
-      return Response.json({ error: 'Customer, event details, and a valid payment method are required.' }, { status: 400 });
+      return Response.json({ error: 'Customer, service details, and a valid payment method are required.' }, { status: 400 });
     }
 
+    const { data: account } = await supabaseAdmin.from('accounts').select('id,is_active').eq('id', body.account_id).maybeSingle();
+    if (!account?.is_active) return Response.json({ error: 'Select an active company workspace.' }, { status: 400 });
+    // The database assigns numbering; callers cannot supply generated fields.
+    const fields = ['account_id', 'customer_name', 'customer_email', 'cc_emails', 'event_date', 'guest_count', 'event_location', 'service_type', 'description', 'subtotal', 'discount_amount', 'sales_tax_rate', 'sales_tax_amount', 'amount', 'credit_card_fee', 'deposit_amount', 'currency', 'due_date', 'provider', 'provider_reference', 'payment_url', 'status', 'notes'];
+    const payload = Object.fromEntries(fields.filter(field => Object.prototype.hasOwnProperty.call(body, field)).map(field => [field, body[field]]));
     const { data, error } = await supabaseAdmin
       .from('invoices')
-      .insert({ ...body, created_by: profile.id })
+      .insert({ ...payload, amount_paid: 0, created_by: profile.id })
       .select(invoiceFields)
       .single();
 

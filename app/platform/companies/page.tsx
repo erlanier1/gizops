@@ -1,6 +1,6 @@
 'use client';
 
-import { useCallback, useEffect, useMemo, useState } from 'react';
+import { useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createClientComponentClient } from '@supabase/auth-helpers-nextjs';
 import { AlertCircle, Building2, CheckCircle2, Clock, CreditCard, Loader2, Mail, Plus, Save, SlidersHorizontal, Trash2 } from 'lucide-react';
 import { useRouter } from 'next/navigation';
@@ -81,8 +81,8 @@ function slugify(value: string) {
     .toLowerCase()
     .trim()
     .replace(/[^a-z0-9]+/g, '-')
-    .replace(/^-+|-+$/g, '')
-    .slice(0, 60);
+    .slice(0, 60)
+    .replace(/^-+|-+$/g, '');
 }
 
 function moduleSummary(rows: AccountModuleRow[] | undefined) {
@@ -178,6 +178,7 @@ export default function PlatformCompaniesPage() {
   const [customizationForms, setCustomizationForms] = useState<Record<string, { industry: Industry; label_overrides: Partial<Record<ModuleKey, string>> }>>({});
   const [selectedModules, setSelectedModules] = useState<ModuleKey[]>(['meal_prep', 'pos', 'inventory', 'contacts']);
   const [form, setForm] = useState<CompanyForm>(initialForm);
+  const slugEdited = useRef(false);
   const [toast, setToast] = useState<{ message: string; type: 'success' | 'error' } | null>(null);
 
   const selectedSet = useMemo(() => new Set(selectedModules), [selectedModules]);
@@ -267,10 +268,11 @@ export default function PlatformCompaniesPage() {
   }, [authLoading, fetchAccounts, isSuperAdmin]);
 
   const updateForm = (key: keyof CompanyForm, value: string | Industry) => {
+    if (key === 'slug') slugEdited.current = true;
     setForm(prev => ({
       ...prev,
       [key]: value,
-      slug: key === 'name' && !prev.slug ? slugify(value) : prev.slug,
+      slug: key === 'slug' ? value : key === 'name' && !slugEdited.current ? slugify(value) : prev.slug,
     }));
   };
 
@@ -282,9 +284,21 @@ export default function PlatformCompaniesPage() {
     event.preventDefault();
     setSaving(true);
 
-    const cleanSlug = slugify(form.slug || form.name);
+    const cleanSlug = slugify(form.slug);
     if (!form.name.trim() || !cleanSlug) {
       setToast({ message: 'Company name and slug are required.', type: 'error' });
+      setSaving(false);
+      return;
+    }
+
+    const { data: duplicate, error: slugError } = await supabase
+      .from('accounts')
+      .select('id')
+      .eq('slug', cleanSlug)
+      .maybeSingle();
+
+    if (slugError || duplicate) {
+      setToast({ message: duplicate ? 'That platform slug is already in use. Choose a different slug.' : 'Could not verify slug availability. Please try again.', type: 'error' });
       setSaving(false);
       return;
     }
@@ -302,7 +316,7 @@ export default function PlatformCompaniesPage() {
       .single();
 
     if (accountError || !account) {
-      setToast({ message: accountError?.message ?? 'Company could not be created.', type: 'error' });
+      setToast({ message: accountError?.code === '23505' ? 'That platform slug is already in use. Choose a different slug.' : accountError?.message ?? 'Company could not be created.', type: 'error' });
       setSaving(false);
       return;
     }
@@ -330,6 +344,7 @@ export default function PlatformCompaniesPage() {
       setToast({ message: profileError?.message ?? modulesError?.message ?? 'Company was created, but setup was incomplete.', type: 'error' });
     } else {
       setToast({ message: `${form.name} was created with ${selectedModules.length} enabled modules.`, type: 'success' });
+      slugEdited.current = false;
       setForm(initialForm);
       setSelectedModules(['meal_prep', 'pos', 'inventory', 'contacts']);
       fetchAccounts();
@@ -593,7 +608,7 @@ export default function PlatformCompaniesPage() {
             </div>
             <div>
               <label className={labelClass} htmlFor="company_slug">Platform slug *</label>
-              <input id="company_slug" className={inputClass} value={form.slug} onChange={event => updateForm('slug', slugify(event.target.value))} placeholder="acme-catering" />
+              <input id="company_slug" className={inputClass} value={form.slug} onChange={event => updateForm('slug', event.target.value)} onBlur={() => setForm(prev => ({ ...prev, slug: slugify(prev.slug) }))} maxLength={60} required placeholder="acme-catering" />
             </div>
             <div>
               <label className={labelClass} htmlFor="company_industry">Industry</label>

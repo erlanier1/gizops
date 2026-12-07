@@ -1,12 +1,13 @@
 'use client';
 
-import { FormEvent, useCallback, useEffect, useMemo, useState } from 'react';
+import { FormEvent, useCallback, useEffect, useMemo, useRef, useState } from 'react';
 import { createClientComponentClient } from '@supabase/auth-helpers-nextjs';
 import { BadgeDollarSign, Copy, Download, ExternalLink, Loader2, Mail, Pencil, Plus, RefreshCw, X } from 'lucide-react';
 import { RateQuantityCalculator } from '@/components/rate-quantity-calculator';
 import { CustomerPicker } from '@/components/customer-picker';
 import { PageHeader } from '@/components/page-header';
 import { Toast } from '@/components/ui/toast';
+import { formatInvoiceNumber } from '@/lib/invoice-number';
 import { useAccountScope } from '@/lib/account-scope';
 
 type Provider = 'credit_card' | 'cash_app' | 'zelle' | 'corporate_check' | 'paypal' | 'stripe';
@@ -15,6 +16,7 @@ type InvoiceStatus = 'draft' | 'sent' | 'partially_paid' | 'paid' | 'overdue' | 
 type Invoice = {
   id: string;
   invoice_number: number;
+  invoice_reference: string | null;
   customer_name: string;
   customer_email: string | null;
   cc_emails: string[];
@@ -68,10 +70,6 @@ function money(amount: number, currency = 'USD') {
   return amount.toLocaleString('en-US', { style: 'currency', currency });
 }
 
-function invoiceLabel(invoiceNumber: number) {
-  return `INV-${String(invoiceNumber).padStart(6, '0')}`;
-}
-
 function paymentMethodLabel(provider: Provider) {
   return ({
     credit_card: 'Credit card',
@@ -94,7 +92,10 @@ function statusClass(status: InvoiceStatus) {
 
 export default function InvoicesPage() {
   const supabase = useMemo(() => createClientComponentClient(), []);
-  const { selectedAccount, selectedAccountId } = useAccountScope();
+  const { accounts, selectedAccount, selectedAccountId, setSelectedAccountId } = useAccountScope();
+  const generalService = selectedAccount?.industry === 'general_service';
+  const currentAccountId = useRef(selectedAccountId);
+  currentAccountId.current = selectedAccountId;
   const [invoices, setInvoices] = useState<Invoice[]>([]);
   const [form, setForm] = useState(blankForm);
   const [editingInvoice, setEditingInvoice] = useState<Invoice | null>(null);
@@ -117,9 +118,10 @@ export default function InvoicesPage() {
     }
     const { data, error } = await supabase
       .from('invoices')
-      .select('id, invoice_number, customer_name, customer_email, cc_emails, event_date, guest_count, event_location, service_type, description, subtotal, discount_amount, sales_tax_rate, sales_tax_amount, amount, credit_card_fee, deposit_amount, amount_paid, currency, due_date, provider, provider_reference, payment_url, status, notes, emailed_at, created_at')
+      .select('id, invoice_reference, invoice_number, customer_name, customer_email, cc_emails, event_date, guest_count, event_location, service_type, description, subtotal, discount_amount, sales_tax_rate, sales_tax_amount, amount, credit_card_fee, deposit_amount, amount_paid, currency, due_date, provider, provider_reference, payment_url, status, notes, emailed_at, created_at')
       .eq('account_id', selectedAccountId)
       .order('created_at', { ascending: false });
+    if (currentAccountId.current !== selectedAccountId) return;
     if (error) {
       setInvoices([]);
       setToast({ message: error.message, type: 'error' });
@@ -130,6 +132,12 @@ export default function InvoicesPage() {
   }, [selectedAccountId, supabase]);
 
   useEffect(() => { fetchInvoices(); }, [fetchInvoices]);
+  useEffect(() => {
+    setForm(blankForm);
+    setEditingInvoice(null);
+    setInvoices([]);
+    setShowForm(new URLSearchParams(window.location.search).get('create') === '1');
+  }, [selectedAccountId]);
 
   const visibleInvoices = useMemo(
     () => statusFilter === 'all' ? invoices : invoices.filter(invoice => invoice.status === statusFilter),
@@ -207,7 +215,7 @@ export default function InvoicesPage() {
       return;
     }
     if (!Number.isFinite(discountAmount) || discountAmount < 0 || discountAmount > amount) {
-      setToast({ message: 'Discount must be between $0.00 and the event subtotal.', type: 'error' });
+      setToast({ message: 'Discount must be between $0.00 and the subtotal.', type: 'error' });
       return;
     }
     if (!Number.isFinite(salesTaxRate) || salesTaxRate < 0 || salesTaxRate > 100) {
@@ -260,6 +268,7 @@ export default function InvoicesPage() {
       window.clearTimeout(timeout);
       const body = await response.json();
       if (!response.ok) throw new Error(body.error || 'Invoice could not be saved.');
+      if (currentAccountId.current !== selectedAccountId) return;
       const data = body.invoice;
 
       setInvoices(previous => editingInvoice ? previous.map(item => item.id === data.id ? data as Invoice : item) : [data as Invoice, ...previous]);
@@ -335,22 +344,22 @@ export default function InvoicesPage() {
     <div>
       <PageHeader
         title="Invoices"
-        description={selectedAccount ? `Create and track PayPal or Stripe invoices for ${selectedAccount.name}.` : 'Create and track PayPal or Stripe invoices.'}
+        description={selectedAccount ? `Create and track standalone invoices for ${selectedAccount.name}. No event or quote required.` : 'Choose a billing company to create standalone invoices.'}
         action={selectedAccountId ? (
           <button type="button" onClick={() => showForm ? closeForm() : setShowForm(true)} className="inline-flex items-center gap-2 rounded-lg bg-ember px-3 py-2 text-xs font-medium text-white hover:bg-ember-dark">
             {showForm ? <X className="h-4 w-4" /> : <Plus className="h-4 w-4" />}
-            {showForm ? 'Close' : 'New Invoice'}
+            {showForm ? 'Close' : 'Create Invoice'}
           </button>
         ) : undefined}
       />
 
       {!selectedAccountId && (
-        <div className="mb-5 rounded-xl border border-amber-800/70 bg-amber-950/30 px-4 py-3 text-sm text-amber-200">Select a company workspace from the sidebar to manage its invoices.</div>
+        <div className="mb-5 rounded-xl border border-amber-800/70 bg-amber-950/30 px-4 py-3 text-sm text-amber-200"><label>Billing company<select className={`${inputClass} mt-2`} value={selectedAccountId || ''} onChange={event => setSelectedAccountId(event.target.value || null)}><option value="">Choose a company workspace</option>{accounts.filter(account => account.is_active).map(account => <option key={account.id} value={account.id}>{account.name}</option>)}</select></label><p className="mt-2">ACIRE Platform is the admin console. To bill as ACIRE Innovations Inc., create its own company under Companies, then select it here.</p></div>
       )}
 
       {showForm && selectedAccountId && (
         <form id="invoice-editor" onSubmit={createInvoice} className="mb-6 scroll-mt-4 rounded-xl border-2 border-ember/60 bg-smoke p-5 shadow-lg shadow-ember/10">
-          <div className="mb-4 flex items-center gap-2"><BadgeDollarSign className="h-5 w-5 text-ember" /><h2 className="font-semibold text-cream">{editingInvoice ? `Edit ${invoiceLabel(editingInvoice.invoice_number)}` : 'New Invoice'}</h2></div>
+          <div className="mb-4 flex items-center gap-2"><BadgeDollarSign className="h-5 w-5 text-ember" /><h2 className="font-semibold text-cream">{editingInvoice ? `Edit ${formatInvoiceNumber(editingInvoice)}` : 'New Invoice'}</h2></div>
           <CustomerPicker accountId={selectedAccountId} onSelect={contact => setForm(previous => ({ ...previous, customerName: contact.name, customerEmail: contact.email }))} />
           <div className="grid gap-4 md:grid-cols-2">
             <label className="text-xs font-medium text-mist">Customer name<input required className={`${inputClass} mt-1.5`} value={form.customerName} onChange={event => setForm({ ...form, customerName: event.target.value })} /></label>
@@ -363,20 +372,20 @@ export default function InvoicesPage() {
               })} />
               <label className="text-xs font-medium text-mist">CC (optional)<input className={inputClass} value={form.ccEmails} onChange={event => setForm({ ...form, ccEmails: event.target.value })} placeholder="name@example.com, accounts@example.com" /><span className="mt-1 block">Separate addresses with commas or semicolons. CC recipients are visible to everyone on the email.</span></label>
             </div>
-            <label className="text-xs font-medium text-mist">Event date<input type="date" className={`${inputClass} mt-1.5`} value={form.eventDate} onChange={event => setForm({ ...form, eventDate: event.target.value })} /></label>
-            <label className="text-xs font-medium text-mist">Guest count<input min="1" step="1" type="number" className={`${inputClass} mt-1.5`} value={form.guestCount} onChange={event => setForm({ ...form, guestCount: event.target.value })} placeholder="Number of guests" /></label>
-            <label className="text-xs font-medium text-mist">Event location<input className={`${inputClass} mt-1.5`} value={form.eventLocation} onChange={event => setForm({ ...form, eventLocation: event.target.value })} placeholder="Venue or full address" /></label>
-            <label className="text-xs font-medium text-mist">Service type<input className={`${inputClass} mt-1.5`} value={form.serviceType} onChange={event => setForm({ ...form, serviceType: event.target.value })} placeholder="Catering, food truck, delivery..." /></label>
-            <RateQuantityCalculator key={editingInvoice?.id || 'new'} onSubtotalChange={amount => setForm(previous => ({ ...previous, amount }))} />
-            <label className="text-xs font-medium text-mist">Event subtotal (USD)<span className="relative mt-1.5 block"><span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-mist">$</span><input required min="0.01" step="0.01" type="number" inputMode="decimal" className={`${inputClass} pl-7`} value={form.amount} onChange={event => setForm({ ...form, amount: event.target.value })} placeholder="0.00" /></span></label>
+            <label className="text-xs font-medium text-mist">{generalService ? 'Service date (optional)' : 'Event date'}<input type="date" className={`${inputClass} mt-1.5`} value={form.eventDate} onChange={event => setForm({ ...form, eventDate: event.target.value })} /></label>
+            {!generalService && <label className="text-xs font-medium text-mist">Guest count<input min="1" step="1" type="number" className={`${inputClass} mt-1.5`} value={form.guestCount} onChange={event => setForm({ ...form, guestCount: event.target.value })} placeholder="Number of guests" /></label>}
+            <label className="text-xs font-medium text-mist">{generalService ? 'Service location (optional)' : 'Event location'}<input className={`${inputClass} mt-1.5`} value={form.eventLocation} onChange={event => setForm({ ...form, eventLocation: event.target.value })} placeholder="Venue or full address" /></label>
+            <label className="text-xs font-medium text-mist">Service type<input className={`${inputClass} mt-1.5`} value={form.serviceType} onChange={event => setForm({ ...form, serviceType: event.target.value })} placeholder={generalService ? "Consulting, development, maintenance..." : "Catering, food truck, delivery..."} /></label>
+            <RateQuantityCalculator generalService={generalService} key={editingInvoice?.id || 'new'} onSubtotalChange={amount => setForm(previous => ({ ...previous, amount }))} />
+            <label className="text-xs font-medium text-mist">{generalService ? 'Service subtotal (USD)' : 'Event subtotal (USD)'}<span className="relative mt-1.5 block"><span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-mist">$</span><input required min="0.01" step="0.01" type="number" inputMode="decimal" className={`${inputClass} pl-7`} value={form.amount} onChange={event => setForm({ ...form, amount: event.target.value })} placeholder="0.00" /></span></label>
             <label className="text-xs font-medium text-mist">Discount (USD)<span className="relative mt-1.5 block"><span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-mist">$</span><input min="0" step="0.01" type="number" inputMode="decimal" className={`${inputClass} pl-7`} value={form.discountAmount} onChange={event => setForm({ ...form, discountAmount: event.target.value })} placeholder="0.00" /></span></label>
             <label className="text-xs font-medium text-mist">Sales tax rate<span className="relative mt-1.5 block"><input min="0" max="100" step="0.01" type="number" inputMode="decimal" className={`${inputClass} pr-8`} value={form.salesTaxRate} onChange={event => setForm({ ...form, salesTaxRate: event.target.value })} placeholder="0.00" /><span className="pointer-events-none absolute inset-y-0 right-3 flex items-center text-sm text-mist">%</span></span></label>
             <label className="text-xs font-medium text-mist">Deposit required (USD)<span className="relative mt-1.5 block"><span className="pointer-events-none absolute inset-y-0 left-3 flex items-center text-sm text-mist">$</span><input min="0" step="0.01" type="number" inputMode="decimal" className={`${inputClass} pl-7`} value={form.depositAmount} onChange={event => setForm({ ...form, depositAmount: event.target.value })} placeholder="0.00" /></span></label>
             <label className="text-xs font-medium text-mist">Due date<input type="date" className={`${inputClass} mt-1.5`} value={form.dueDate} onChange={event => setForm({ ...form, dueDate: event.target.value })} /></label>
-            <label className="text-xs font-medium text-mist">Payment method<select className={`${inputClass} mt-1.5`} value={form.provider} onChange={event => setForm({ ...form, provider: event.target.value as Provider })}><option value="credit_card">Credit card - add 2.5% fee</option><option value="cash_app">Cash App - add 2.5% fee</option><option value="zelle">Zelle</option><option value="corporate_check">Corporate check only</option>{editingInvoice?.provider==='paypal'&&<option value="paypal">PayPal (legacy)</option>}{editingInvoice?.provider==='stripe'&&<option value="stripe">Stripe (legacy)</option>}</select></label>
-            <label className="text-xs font-medium text-mist">Payment link (optional)<span className="mt-1.5 flex gap-2"><input type="url" placeholder="Generate or paste the payment link" className={inputClass} value={form.paymentUrl} onChange={event => setForm({ ...form, paymentUrl: event.target.value })} /><button type="button" onClick={generatePaymentLink} disabled={generatingPaymentLink} className="whitespace-nowrap rounded-lg border border-ember px-3 text-xs font-semibold text-ember hover:bg-ember/10 disabled:opacity-60">{generatingPaymentLink ? 'Generating.' : 'Generate Link'}</button></span></label>
+            <label className="text-xs font-medium text-mist">Payment method<select className={`${inputClass} mt-1.5`} value={form.provider} onChange={event => setForm({ ...form, provider: event.target.value as Provider })}><option value="credit_card">Credit card — add 2.5% fee</option><option value="cash_app">Cash App — add 2.5% fee</option><option value="zelle">Zelle</option><option value="corporate_check">Corporate check only</option>{editingInvoice?.provider==='paypal'&&<option value="paypal">PayPal (legacy)</option>}{editingInvoice?.provider==='stripe'&&<option value="stripe">Stripe (legacy)</option>}</select></label>
+            <label className="text-xs font-medium text-mist">Payment link (optional)<span className="mt-1.5 flex gap-2"><input type="url" placeholder="Generate or paste the payment link" className={inputClass} value={form.paymentUrl} onChange={event => setForm({ ...form, paymentUrl: event.target.value })} /><button type="button" onClick={generatePaymentLink} disabled={generatingPaymentLink} className="whitespace-nowrap rounded-lg border border-ember px-3 text-xs font-semibold text-ember hover:bg-ember/10 disabled:opacity-60">{generatingPaymentLink ? 'Generating…' : 'Generate Link'}</button></span></label>
             <div className="rounded-lg border border-line bg-coal p-4 text-sm md:col-span-2"><div className="flex justify-between text-mist"><span>Subtotal</span><span>{money(subtotalPreview)}</span></div>{discountPreview > 0 && <div className="mt-1 flex justify-between text-green-400"><span>Discount</span><span>-{money(discountPreview)}</span></div>}<div className="mt-1 flex justify-between text-mist"><span>Sales tax ({Number(form.salesTaxRate || 0).toFixed(2)}%)</span><span>{money(salesTaxPreview)}</span></div>{paymentFeePreview > 0 && <div className="mt-1 flex justify-between text-amber-300"><span>Payment fee (2.5%)</span><span>{money(paymentFeePreview)}</span></div>}<div className="mt-3 flex justify-between border-t border-line pt-3 text-base font-bold text-cream"><span>Total Due</span><span>{money(totalDuePreview)}</span></div></div>
-            <label className="text-xs font-medium text-mist md:col-span-2">Event menu and services<textarea required rows={10} className={`${inputClass} mt-1.5 min-h-56 resize-y leading-6`} value={form.description} onChange={event => setForm({ ...form, description: event.target.value })} placeholder="Add the complete event menu, quantities, service details, rentals, staffing, delivery, and other event notes." /></label>
+            <label className="text-xs font-medium text-mist md:col-span-2">{generalService ? 'Services, hours, quantities and rates' : 'Event menu and services'}<textarea required rows={10} className={`${inputClass} mt-1.5 min-h-56 resize-y leading-6`} value={form.description} onChange={event => setForm({ ...form, description: event.target.value })} placeholder={generalService ? "Describe services, hours, quantities and rates, or a flat project fee." : "Add the complete event menu, quantities, service details, rentals, staffing, delivery, and other event notes."} /></label>
             <label className="text-xs font-medium text-mist md:col-span-2">Internal notes<textarea rows={3} className={`${inputClass} mt-1.5`} value={form.notes} onChange={event => setForm({ ...form, notes: event.target.value })} /></label>
           </div>
           <div className="mt-4 flex items-center justify-between gap-4"><p className="text-xs text-mist/60">{editingInvoice ? 'Payments and the invoice number are preserved when editing.' : 'Accepted: credit card, Cash App, Zelle, and corporate checks only.'}</p><button disabled={saving} className="inline-flex items-center gap-2 rounded-lg bg-ember px-4 py-2 text-sm font-medium text-white disabled:opacity-60">{saving && <Loader2 className="h-4 w-4 animate-spin" />}{editingInvoice ? 'Save Changes' : 'Save Invoice'}</button></div>
@@ -397,8 +406,8 @@ export default function InvoicesPage() {
         {loading ? <div className="flex min-h-56 items-center justify-center"><Loader2 className="h-6 w-6 animate-spin text-ember" /></div> : visibleInvoices.length === 0 ? <div className="px-5 py-12 text-sm text-mist/70">No invoices match this view.</div> : <div className="divide-y divide-line">{visibleInvoices.map(invoice => (
           <article key={invoice.id} className="p-5">
             <div className="flex flex-col gap-4 lg:flex-row lg:items-start lg:justify-between">
-              <div><div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold text-cream">{invoice.customer_name}</h3><span className="rounded-full border border-ember/40 bg-ember/10 px-2 py-0.5 text-[10px] font-semibold text-ember">{invoiceLabel(invoice.invoice_number)}</span><span className="rounded-full border border-line bg-coal px-2 py-0.5 text-[10px] font-semibold text-mist">{paymentMethodLabel(invoice.provider)}</span><span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusClass(invoice.status)}`}>{invoice.status}</span></div><p className="mt-1 text-xs text-mist/60">{invoice.customer_email || 'No email'} � {new Date(invoice.created_at).toLocaleDateString()}</p><p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-mist">{invoice.description}</p>{invoice.notes && <p className="mt-2 text-xs text-mist/60">{invoice.notes}</p>}</div>
-              <div className="min-w-64"><p className="text-xl font-bold text-cream">{money(Number(invoice.amount), invoice.currency)}</p>{Number(invoice.credit_card_fee || 0) > 0 && <p className="text-xs text-amber-300">Includes 2.5% card fee: {money(Number(invoice.credit_card_fee), invoice.currency)}</p>}{Number(invoice.deposit_amount || 0) > 0 && <p className="text-xs text-cyan-300">Deposit required: {money(Number(invoice.deposit_amount), invoice.currency)}</p>}<p className="text-xs text-green-400">Paid: {money(Number(invoice.amount_paid || 0), invoice.currency)}</p><p className="text-xs font-semibold text-amber-400">Balance due: {money(Math.max(0, Number(invoice.amount) - Number(invoice.amount_paid || 0)), invoice.currency)}</p><p className="mb-3 mt-1 text-xs text-mist/60">{invoice.due_date ? `Due ${new Date(`${invoice.due_date}T00:00:00`).toLocaleDateString()}` : 'No due date'}</p><div className="mb-2 flex gap-2"><input aria-label={`Payment amount for ${invoice.customer_name}`} min="0.01" max={Math.max(0, Number(invoice.amount) - Number(invoice.amount_paid || 0))} step="0.01" type="number" placeholder="Payment amount" className={inputClass} value={paymentAmounts[invoice.id] ?? ''} onChange={event => setPaymentAmounts(previous => ({ ...previous, [invoice.id]: event.target.value }))} disabled={invoice.status === 'paid' || invoice.status === 'void'} /><button type="button" onClick={() => recordPayment(invoice)} disabled={recordingPayment === invoice.id || invoice.status === 'paid' || invoice.status === 'void'} className="whitespace-nowrap rounded-lg bg-ember px-3 py-2 text-xs font-medium text-white disabled:opacity-50">{recordingPayment === invoice.id ? 'Saving.' : 'Record Payment'}</button></div><div className="flex gap-2">{invoice.payment_url && <><button type="button" onClick={() => copyLink(invoice.payment_url!)} className="rounded-lg border border-line p-2 text-mist hover:bg-hover" title="Copy payment link"><Copy className="h-4 w-4" /></button><a href={invoice.payment_url} target="_blank" rel="noreferrer" className="rounded-lg border border-line p-2 text-mist hover:bg-hover" title="Open payment link"><ExternalLink className="h-4 w-4" /></a></>}<select aria-label={`Status for ${invoice.customer_name}`} className={inputClass} value={invoice.status} onChange={event => updateStatus(invoice, event.target.value as InvoiceStatus)}>{statuses.map(status => <option key={status} value={status}>{status.replace('_', ' ')}</option>)}</select></div></div>
+              <div><div className="flex flex-wrap items-center gap-2"><h3 className="font-semibold text-cream">{invoice.customer_name}</h3><span className="rounded-full border border-ember/40 bg-ember/10 px-2 py-0.5 text-[10px] font-semibold text-ember">{formatInvoiceNumber(invoice)}</span><span className="rounded-full border border-line bg-coal px-2 py-0.5 text-[10px] font-semibold text-mist">{paymentMethodLabel(invoice.provider)}</span><span className={`rounded-full border px-2 py-0.5 text-[10px] font-semibold uppercase ${statusClass(invoice.status)}`}>{invoice.status}</span></div><p className="mt-1 text-xs text-mist/60">{invoice.customer_email || 'No email'} · {new Date(invoice.created_at).toLocaleDateString()}</p><p className="mt-3 whitespace-pre-wrap text-sm leading-6 text-mist">{invoice.description}</p>{invoice.notes && <p className="mt-2 text-xs text-mist/60">{invoice.notes}</p>}</div>
+              <div className="min-w-64"><p className="text-xl font-bold text-cream">{money(Number(invoice.amount), invoice.currency)}</p>{Number(invoice.credit_card_fee || 0) > 0 && <p className="text-xs text-amber-300">Includes 2.5% card fee: {money(Number(invoice.credit_card_fee), invoice.currency)}</p>}{Number(invoice.deposit_amount || 0) > 0 && <p className="text-xs text-cyan-300">Deposit required: {money(Number(invoice.deposit_amount), invoice.currency)}</p>}<p className="text-xs text-green-400">Paid: {money(Number(invoice.amount_paid || 0), invoice.currency)}</p><p className="text-xs font-semibold text-amber-400">Balance due: {money(Math.max(0, Number(invoice.amount) - Number(invoice.amount_paid || 0)), invoice.currency)}</p><p className="mb-3 mt-1 text-xs text-mist/60">{invoice.due_date ? `Due ${new Date(`${invoice.due_date}T00:00:00`).toLocaleDateString()}` : 'No due date'}</p><div className="mb-2 flex gap-2"><input aria-label={`Payment amount for ${invoice.customer_name}`} min="0.01" max={Math.max(0, Number(invoice.amount) - Number(invoice.amount_paid || 0))} step="0.01" type="number" placeholder="Payment amount" className={inputClass} value={paymentAmounts[invoice.id] ?? ''} onChange={event => setPaymentAmounts(previous => ({ ...previous, [invoice.id]: event.target.value }))} disabled={invoice.status === 'paid' || invoice.status === 'void'} /><button type="button" onClick={() => recordPayment(invoice)} disabled={recordingPayment === invoice.id || invoice.status === 'paid' || invoice.status === 'void'} className="whitespace-nowrap rounded-lg bg-ember px-3 py-2 text-xs font-medium text-white disabled:opacity-50">{recordingPayment === invoice.id ? 'Saving…' : 'Record Payment'}</button></div><div className="flex gap-2">{invoice.payment_url && <><button type="button" onClick={() => copyLink(invoice.payment_url!)} className="rounded-lg border border-line p-2 text-mist hover:bg-hover" title="Copy payment link"><Copy className="h-4 w-4" /></button><a href={invoice.payment_url} target="_blank" rel="noreferrer" className="rounded-lg border border-line p-2 text-mist hover:bg-hover" title="Open payment link"><ExternalLink className="h-4 w-4" /></a></>}<select aria-label={`Status for ${invoice.customer_name}`} className={inputClass} value={invoice.status} onChange={event => updateStatus(invoice, event.target.value as InvoiceStatus)}>{statuses.map(status => <option key={status} value={status}>{status.replace('_', ' ')}</option>)}</select></div></div>
             </div>
             <div className="mt-4 flex flex-col gap-3 border-t border-line pt-4 sm:flex-row sm:items-center sm:justify-between">
               <div className="flex flex-wrap gap-x-5 gap-y-1 text-xs text-mist/70"><span>Event: {invoice.event_date ? new Date(`${invoice.event_date}T00:00:00`).toLocaleDateString() : 'Not set'}</span><span>Guests: {invoice.guest_count || 'Not set'}</span><span>Service: {invoice.service_type || 'Not set'}</span><span>Location: {invoice.event_location || 'Not set'}</span></div>
