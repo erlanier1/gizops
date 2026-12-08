@@ -1,17 +1,17 @@
 'use client';
 
 import { useEffect, useMemo, useState, Suspense } from 'react';
-import { useRouter, useSearchParams } from 'next/navigation';
+import { useSearchParams } from 'next/navigation';
 import { createClientComponentClient } from '@supabase/auth-helpers-nextjs';
 import { Flame, Loader2, Clock, ArrowLeft, Mail, KeyRound, Eye, EyeOff } from 'lucide-react';
 import { InstallAppButton } from '@/components/install-app-button';
+import { SignInTimeoutError, withSignInTimeout } from '@/lib/sign-in-timeout';
 
 // Shared input class — text-base (16px) prevents iOS zoom on focus
 const inp = 'w-full rounded-lg bg-coal border border-line px-4 py-3.5 text-base text-cream placeholder-mist/40 focus:border-ember focus:outline-none focus:ring-1 focus:ring-ember transition-colors min-h-[48px]';
 const REMEMBER_EMAIL_KEY = 'gizops.remembered-email';
 
 function LoginContent() {
-  const router = useRouter();
   const searchParams = useSearchParams();
   const supabase = useMemo(() => createClientComponentClient(), []);
 
@@ -55,20 +55,26 @@ function LoginContent() {
     e.preventDefault();
     setLoading(true);
     setError(null);
-    const { error } = await supabase.auth.signInWithPassword({ email, password });
-    if (error) {
-      setError('Invalid email or password. Contact your admin.');
+    try {
+      const { error } = await withSignInTimeout(supabase.auth.signInWithPassword({ email: email.trim(), password }));
+      if (error) {
+        setError('Invalid email or password. Contact your admin.');
+        return;
+      }
+      // Remembering an address must never prevent a successful sign-in.
+      try {
+        if (rememberEmail) window.localStorage.setItem(REMEMBER_EMAIL_KEY, email.trim());
+        else window.localStorage.removeItem(REMEMBER_EMAIL_KEY);
+      } catch {}
+      // Start with a fresh authenticated document rather than stale router state.
+      window.location.assign('/dashboard');
+    } catch (error) {
+      setError(error instanceof SignInTimeoutError
+        ? error.message
+        : 'Could not complete sign-in. Check your connection and try again.');
+    } finally {
       setLoading(false);
-      return;
     }
-
-    if (rememberEmail) {
-      window.localStorage.setItem(REMEMBER_EMAIL_KEY, email.trim());
-    } else {
-      window.localStorage.removeItem(REMEMBER_EMAIL_KEY);
-    }
-
-    router.push('/dashboard');
   };
 
   const handleForgotPassword = async (e: React.FormEvent) => {
@@ -277,8 +283,9 @@ function LoginContent() {
                 </label>
 
                 {error && (
-                  <div className="rounded-lg bg-red-950/60 border border-red-800/60 px-3.5 py-2.5">
+                  <div role="alert" className="rounded-lg bg-red-950/60 border border-red-800/60 px-3.5 py-2.5">
                     <p className="text-xs text-red-400">{error}</p>
+                    <button type="button" onClick={() => window.location.reload()} className="mt-2 text-xs text-cream underline underline-offset-2">Reload sign-in</button>
                   </div>
                 )}
 
