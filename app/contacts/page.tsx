@@ -25,6 +25,9 @@ type ContactLead = {
   message: string | null;
   consent_to_contact: boolean;
   created_at: string;
+  screening: { reasons?: string[] } | null;
+  // Realtime INSERT delivers the raw row shape rather than the selected alias.
+  metadata?: { spam_shield?: { reasons?: string[] } };
 };
 
 const statusOptions: LeadStatus[] = ['new', 'contacted', 'quoted', 'booked', 'closed', 'spam'];
@@ -36,6 +39,18 @@ const leadViews: { value: LeadView; label: string }[] = [
   { value: 'spam', label: 'Spam' },
   { value: 'all', label: 'All' },
 ];
+const reasonLabels: Record<string, string> = {
+  unsolicited_sales_pitch: 'Possible unsolicited sales or marketing pitch',
+  unrelated_promotion: 'Possible unrelated advertisement or promotion',
+  suspicious_message: 'Unusual message content',
+  invalid_catering_selection: 'Invalid catering form selection',
+  repeat_spam_campaign: 'Matches a previously quarantined message',
+};
+function screeningReasons(lead: ContactLead): string[] {
+  const reasons = lead.screening?.reasons ?? lead.metadata?.spam_shield?.reasons;
+  return Array.isArray(reasons) ? reasons.filter(reason => typeof reason === 'string' && Object.prototype.hasOwnProperty.call(reasonLabels, reason)) : [];
+}
+
 const inputClass = 'rounded-lg bg-coal border border-line px-3 py-2 text-sm text-cream focus:border-ember focus:outline-none focus:ring-1 focus:ring-ember transition-colors';
 
 function formatDate(value: string) {
@@ -63,7 +78,7 @@ export default function ContactsPage() {
     setLoading(true);
     let query = supabase
       .from('contact_leads')
-      .select('id, source, status, contact_name, email, phone, company_name, service_interest, message, consent_to_contact, created_at')
+      .select('id, source, status, contact_name, email, phone, company_name, service_interest, message, consent_to_contact, created_at, screening:metadata->spam_shield')
       .order('created_at', { ascending: false });
 
     if (isSuperAdmin && selectedAccountId) {
@@ -97,7 +112,9 @@ export default function ContactsPage() {
       }, payload => {
         const lead = payload.new as ContactLead;
         setLeads(previous => previous.some(item => item.id === lead.id) ? previous : [lead, ...previous]);
-        setToast({ message: `New lead received: ${lead.contact_name || lead.email || 'Website inquiry'}`, type: 'success' });
+        if (lead.status !== 'spam') {
+          setToast({ message: `New lead received: ${lead.contact_name || lead.email || 'Website inquiry'}`, type: 'success' });
+        }
       })
       .subscribe();
     return () => { supabase.removeChannel(channel); };
@@ -119,14 +136,16 @@ export default function ContactsPage() {
 
   const updateStatus = async (lead: ContactLead, status: LeadStatus) => {
     setSavingStatus(prev => ({ ...prev, [lead.id]: true }));
-    const { error } = await supabase
+    const { data, error } = await supabase
       .from('contact_leads')
       .update({ status, updated_at: new Date().toISOString() })
-      .eq('id', lead.id);
+      .eq('id', lead.id)
+      .select('id')
+      .maybeSingle();
     setSavingStatus(prev => ({ ...prev, [lead.id]: false }));
 
-    if (error) {
-      setToast({ message: error.message, type: 'error' });
+    if (error || !data) {
+      setToast({ message: error?.message || 'Unable to update this lead. Check your access and refresh.', type: 'error' });
       return;
     }
 
@@ -135,6 +154,8 @@ export default function ContactsPage() {
       setToast({ message: `${lead.contact_name || 'Lead'} moved to Addressed.`, type: 'success' });
     } else if (status === 'spam') {
       setToast({ message: `${lead.contact_name || 'Lead'} moved to Spam.`, type: 'success' });
+    } else if (lead.status === 'spam' && status === 'new') {
+      setToast({ message: `${lead.contact_name || 'Lead'} restored to Active.`, type: 'success' });
     }
   };
 
@@ -225,6 +246,14 @@ export default function ContactsPage() {
                           {[lead.company_name, lead.service_interest].filter(Boolean).join(' - ')}
                         </p>
                       )}
+                      {lead.status === 'spam' && screeningReasons(lead).length > 0 && (
+                        <div className="mt-3 rounded-lg border border-line bg-coal px-3 py-2 text-xs text-mist">
+                          <p className="font-semibold text-cream">Smart Spam Shield • Held for review</p>
+                          <ul className="mt-1 list-disc space-y-0.5 pl-4">
+                            {screeningReasons(lead).map(reason => <li key={reason}>{reasonLabels[reason]}</li>)}
+                          </ul>
+                        </div>
+                      )}
                       {lead.message && (
                         <p className="mt-3 max-w-3xl whitespace-pre-line text-sm leading-6 text-mist/75">{lead.message}</p>
                       )}
@@ -256,6 +285,12 @@ export default function ContactsPage() {
                           <option key={status} value={status}>{status}</option>
                         ))}
                       </select>
+                      {lead.status === 'spam' && (
+                        <button type="button" disabled={savingStatus[lead.id]} onClick={() => updateStatus(lead, 'new')}
+                          className="mt-2 w-full rounded-lg border border-line px-3 py-2 text-xs font-medium text-cream hover:bg-hover disabled:opacity-50">
+                          Not spam — restore
+                        </button>
+                      )}
                     </div>
                   </div>
                 </article>

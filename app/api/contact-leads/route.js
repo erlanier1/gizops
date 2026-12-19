@@ -1,12 +1,16 @@
 import { Resend } from 'resend';
 import { createHash, timingSafeEqual } from 'node:crypto';
+import { isIP } from 'node:net';
+import { classifyLead, SPAM_SHIELD_VERSION } from '@/lib/lead-screening';
 import { supabaseAdmin } from '@/lib/supabase-admin';
 
 const RATE_LIMIT_WINDOW_MS = 10 * 60 * 1000;
-const RATE_LIMIT_MAX = 5;
+const IP_RATE_LIMIT_MAX = 5;
+const EMAIL_RATE_LIMIT_MAX = 5;
+const MAX_REQUEST_BYTES = 128 * 1024;
+const MAX_BATCH_SIZE = 20;
+const CAMPAIGN_WINDOW_MS = 30 * 24 * 60 * 60 * 1000;
 const DUPLICATE_WINDOW_MS = 30 * 60 * 1000;
-const MIN_FORM_FILL_MS = 2500;
-const MAX_FORM_AGE_MS = 24 * 60 * 60 * 1000;
 
 const corsHeaders = {
   'Access-Control-Allow-Origin': '*',
@@ -48,26 +52,18 @@ function asBoolean(value) {
 }
 
 function getClientIp(req) {
-  return clean(req.headers.get('x-forwarded-for')).split(',')[0].trim()
-    || clean(req.headers.get('x-real-ip'))
-    || 'unknown';
+  // Only trust the host platform's client address. Do not trust caller-supplied
+  // forwarded headers on local/self-hosted deployments.
+  if (process.env.VERCEL !== '1') return null;
+  const value = clean(req.headers.get('x-vercel-forwarded-for'));
+  return isIP(value) ? value : null;
 }
 
 function hashClientIp(req) {
-  const salt = process.env.LEAD_SPAM_SALT || process.env.SUPABASE_SERVICE_ROLE_KEY || 'gizops-leads';
-  return createHash('sha256').update(`${salt}:${getClientIp(req)}`).digest('hex');
-}
-
-function hasTooManyLinks(value) {
-  return (clean(value).match(/(?:https?:\/\/|www\.|\b[a-z0-9-]+\.(?:com|net|org|io|xyz|top|click)\b)/gi) || []).length > 2;
-}
-
-function hasSuspiciousText(value) {
-  const text = clean(value);
-  if (!text) return false;
-  return hasTooManyLinks(text)
-    || /(.)\1{14,}/.test(text)
-    || /\b(?:crypto investment|casino bonus|guest post|seo services|backlinks?|loan approval)\b/i.test(text);
+  const ip = getClientIp(req);
+  if (!ip) return null;
+  const salt = process.env.LEAD_SPAM_SALT || process.env.SUPABASE_SERVICE_ROLE_KEY;
+  return salt ? createHash('sha256').update(`${salt}:${ip}`).digest('hex') : null;
 }
 
 function constantTimeMatch(actual, expected) {
@@ -76,38 +72,62 @@ function constantTimeMatch(actual, expected) {
   return actualBuffer.length === expectedBuffer.length && timingSafeEqual(actualBuffer, expectedBuffer);
 }
 
-function looksLikeBrowserForm(data) {
-  return clean(data.source).toLowerCase() === 'website';
+function trustedWebhook(req) {
+  const expected = clean(process.env.LEAD_WEBHOOK_SECRET);
+  return Boolean(expected && constantTimeMatch(req.headers.get('x-gizops-lead-secret'), expected));
 }
 
-function screenSubmission(body) {
+function isObject(value) {
+  return value !== null && typeof value === 'object' && !Array.isArray(value);
+}
+
+function hasHoneypot(body) {
   const data = getFormIoData(body);
-
-  // Real visitors never see or fill this field. Return a generic success for bots.
-  if (clean(data.fax_number || data.faxNumber)) {
-    return { blocked: true, reason: 'honeypot' };
-  }
-
-  if (looksLikeBrowserForm(data)) {
-    const startedAt = Number(data.form_started_at || data.formStartedAt);
-    const elapsed = Date.now() - startedAt;
-    if (Number.isFinite(startedAt) && (elapsed < MIN_FORM_FILL_MS || elapsed > MAX_FORM_AGE_MS)) {
-      return { blocked: true, reason: 'invalid_form_timing' };
-    }
-  }
-
-  const combinedText = [data.message, data.comments, data.notes, data.details, data.description].join(' ');
-  if (hasSuspiciousText(combinedText)) {
-    return { blocked: true, reason: 'suspicious_content' };
-  }
-
-  return { blocked: false };
+  return [body, data].some(obj => ['fax_number', 'faxNumber', '_gotcha']
+    .some(key => obj[key] != null && String(obj[key]).trim()));
 }
 
-function validateWebhookSecret(req, body) {
-  const expected = process.env.LEAD_WEBHOOK_SECRET;
-  if (!expected || !body?.data) return true;
-  return constantTimeMatch(req.headers.get('x-gizops-lead-secret'), expected);
+async function verifyTurnstile(body, accountSlug, req, trusted) {
+  // Explicit per-tenant rollout: signed server webhooks and other tenants will
+  // keep working until their actual integrations are migrated.
+  const config = clean(process.env.LEAD_TURNSTILE_HOSTS);
+  if (!config) return null;
+  let hosts;
+  try {
+    const map = JSON.parse(config);
+    if (!isObject(map)) throw new Error('Invalid configuration');
+    if (!Object.hasOwn(map, accountSlug)) return null;
+    hosts = map[accountSlug];
+    if (!Array.isArray(hosts) || !hosts.length || hosts.some(host => typeof host !== 'string' || !host.trim())) {
+      throw new Error('Invalid hostname configuration');
+    }
+  } catch {
+    return { error: 'Verification temporarily unavailable. Please try again.', status: 503 };
+  }
+  if (trusted) return null;
+  const secret = clean(process.env.LEAD_TURNSTILE_SECRET);
+  if (!secret) return { error: 'Verification temporarily unavailable. Please try again.', status: 503 };
+  const data = getFormIoData(body);
+  const token = firstClean(data['cf-turnstile-response'], data.turnstileToken);
+  if (!token || token.length > 2048) return { error: 'Please complete the security verification and try again.', status: 400 };
+  try {
+    const payload = { secret, response: token };
+    const ip = getClientIp(req);
+    if (ip) payload.remoteip = ip;
+    const response = await fetch('https://challenges.cloudflare.com/turnstile/v0/siteverify', {
+      method: 'POST', headers: { 'Content-Type': 'application/json' },
+      body: JSON.stringify(payload), signal: AbortSignal.timeout(5000),
+    });
+    if (!response.ok) throw new Error('Verification service unavailable');
+    const result = await response.json();
+    if (result.success !== true || result.action !== 'contact_lead'
+      || !hosts.some(host => host.toLowerCase() === clean(result.hostname).toLowerCase())) {
+      return { error: 'Please complete the security verification and try again.', status: 400 };
+    }
+    return null;
+  } catch {
+    return { error: 'Verification temporarily unavailable. Please try again.', status: 503 };
+  }
 }
 
 function normalizeSource(value, fallback) {
@@ -118,14 +138,43 @@ function normalizeSource(value, fallback) {
 }
 
 async function parseLeadRequest(req) {
-  const contentType = req.headers.get('content-type') ?? '';
-
-  if (contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data')) {
-    const formData = await req.formData();
-    return Object.fromEntries(formData.entries());
+  // Bound actual bytes, not just the caller's Content-Length.
+  if (Number(req.headers.get('content-length')) > MAX_REQUEST_BYTES) {
+    throw Object.assign(new Error('Submission is too large.'), { status: 413 });
   }
-
-  return req.json();
+  const reader = req.body?.getReader();
+  const chunks = [];
+  let total = 0;
+  if (reader) {
+    try {
+      for (;;) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        total += value.byteLength;
+        if (total > MAX_REQUEST_BYTES) {
+          await reader.cancel();
+          throw Object.assign(new Error('Submission is too large.'), { status: 413 });
+        }
+        chunks.push(value);
+      }
+    } finally {
+      reader.releaseLock();
+    }
+  }
+  const bytes = Buffer.concat(chunks);
+  const contentType = req.headers.get('content-type') ?? '';
+  try {
+    if (contentType.includes('application/x-www-form-urlencoded') || contentType.includes('multipart/form-data')) {
+      const formData = await new Response(bytes, { headers: { 'Content-Type': contentType } }).formData();
+      if ([...formData.values()].some(value => typeof value !== 'string')) {
+        throw new Error('File uploads are not supported.');
+      }
+      return Object.fromEntries(formData.entries());
+    }
+    return JSON.parse(bytes.toString('utf8'));
+  } catch {
+    throw Object.assign(new Error('Invalid submission format.'), { status: 400 });
+  }
 }
 
 function getFormIoData(body) {
@@ -152,11 +201,12 @@ function normalizeLeadPayload(body, req) {
   const combinedName = [firstName, lastName].filter(Boolean).join(' ');
   const formIoSubmissionId = clean(body._id || body.submissionId || body.submission_id || data._id || data.submissionId || data.submission_id);
   const eventType = firstClean(data.eventType, data.event_type, data.event, body.eventType, body.event_type);
-  const guestCount = firstClean(data.guestCount, data.guest_count, data.guests, body.guestCount, body.guest_count);
+  const guestCount = firstClean(...[data.guestCount, data.guest_count, data.guests, body.guestCount, body.guest_count]
+    .map(value => Number.isSafeInteger(value) ? String(value) : value));
   const eventDate = firstClean(data.eventDate, data.event_date, data.date, body.eventDate, body.event_date);
   const serviceStyle = firstClean(data.serviceStyle, data.service_style, body.serviceStyle, body.service_style);
   const interests = cleanList(data.interests || data.interestedIn || data.interested_in || data.whatInterested || data.what_interested || body.interests);
-  const directMessage = firstClean(data.message, data.comments, data.notes, data.details, data.description, data.eventDetails, data.event_details, body.message);
+  const directMessage = firstClean(data.message, data.comments, data.notes, data.details, data.description, data.eventDetails, data.event_details, body.message, body.comments, body.notes, body.details, body.description, body.eventDetails, body.event_details);
   const eventSummary = [
     eventType && `Event type: ${eventType}`,
     guestCount && `Guest count: ${guestCount}`,
@@ -192,10 +242,10 @@ function normalizeLeadPayload(body, req) {
     companyName: firstClean(data.companyName, data.company_name, data.company, data.businessName, data.business_name, body.companyName, body.company_name),
     serviceInterest: firstClean(data.serviceInterest, data.service_interest, data.service, data.interest, data.projectType, data.project_type, eventType, body.serviceInterest, body.service_interest),
     message: eventSummary,
+    directMessage, eventType, guestCount, serviceStyle,
     source: normalizeSource(firstClean(data.source, body.source), body.data ? 'form_io' : 'formspree'),
     consentToContact: asBoolean(data.consentToContact ?? data.consent_to_contact ?? data.consent ?? body.consentToContact ?? body.consent_to_contact ?? true),
     formIoSubmissionId,
-    rawData: body,
   };
 }
 
@@ -231,25 +281,19 @@ async function notifyBusiness({ business, lead }) {
   return { sent: true, reason: null };
 }
 
-async function saveLead(body, req) {
-  const screening = screenSubmission(body);
-  if (screening.blocked) {
-    console.warn('Blocked suspected lead spam.', { reason: screening.reason });
+async function saveLead(body, req, trusted) {
+  if (!isObject(body) || (body.data !== undefined && !isObject(body.data))) {
+    return { error: 'Invalid submission format.', status: 400 };
+  }
+  if (hasHoneypot(body)) {
+    console.warn('Blocked suspected lead spam.', { reason: 'honeypot' });
     return { success: true, filtered: true };
   }
 
   const {
-    accountSlug,
-    contactName,
-    email,
-    phone,
-    companyName,
-    serviceInterest,
-    message,
-    source,
-    consentToContact,
-    formIoSubmissionId,
-    rawData,
+    accountSlug, contactName, email, phone, companyName, serviceInterest,
+    message, source, consentToContact, formIoSubmissionId,
+    directMessage, eventType, guestCount, serviceStyle,
   } = normalizeLeadPayload(body, req);
 
   if (!accountSlug || !contactName || !email) {
@@ -261,7 +305,9 @@ async function saveLead(body, req) {
   }
 
   if (
-    contactName.length > 120
+    accountSlug.length > 100
+    || formIoSubmissionId.length > 200
+    || contactName.length > 120
     || phone.length > 40
     || companyName.length > 160
     || serviceInterest.length > 160
@@ -285,19 +331,22 @@ async function saveLead(body, req) {
   }
 
 
-  const ipHash = hashClientIp(req);
+  const verificationError = await verifyTurnstile(body, accountSlug, req, trusted);
+  if (verificationError) return verificationError;
+  const screening = classifyLead({ directMessage, accountSlug, eventType, guestCount, serviceStyle });
+  const ipHash = trusted ? null : hashClientIp(req);
   const rateLimitStart = new Date(Date.now() - RATE_LIMIT_WINDOW_MS).toISOString();
-  const { count: recentIpCount, error: rateLimitError } = await supabaseAdmin
-    .from('contact_leads')
-    .select('id', { count: 'exact', head: true })
-    .eq('account_id', account.id)
-    .eq('metadata->>ip_hash', ipHash)
-    .gte('created_at', rateLimitStart);
-
-  if (rateLimitError) {
-    console.error('Lead rate-limit check failed.', rateLimitError);
-  } else if ((recentIpCount ?? 0) >= RATE_LIMIT_MAX) {
-    return { error: 'Too many requests. Please wait a few minutes and try again.', status: 429 };
+  const checks = [['email', email, EMAIL_RATE_LIMIT_MAX]];
+  if (ipHash) checks.push(['metadata->>ip_hash', ipHash, IP_RATE_LIMIT_MAX]);
+  for (const [field, value, limit] of checks) {
+    const { count, error } = await supabaseAdmin.from('contact_leads')
+      .select('id', { count: 'exact', head: true })
+      .eq('account_id', account.id).eq(field, value).gte('created_at', rateLimitStart);
+    if (error || count == null) {
+      console.error('Lead rate-limit check failed.');
+      return { error: 'Submission temporarily unavailable. Please try again.', status: 503 };
+    }
+    if (count >= limit) return { error: 'Too many requests. Please wait a few minutes and try again.', status: 429 };
   }
 
   const duplicateStart = new Date(Date.now() - DUPLICATE_WINDOW_MS).toISOString();
@@ -310,42 +359,53 @@ async function saveLead(body, req) {
     .limit(10);
 
   if (duplicateError) {
-    console.error('Lead duplicate check failed.', duplicateError);
+    console.error('Lead duplicate check failed.');
+    return { error: 'Submission temporarily unavailable. Please try again.', status: 503 };
   } else {
     const duplicate = recentMatches?.find(item => clean(item.message) === clean(message));
     if (duplicate) {
       return {
         success: true,
         duplicate: true,
-        leadId: duplicate.id,
-        createdAt: duplicate.created_at,
         emailNotification: { sent: false, reason: 'An identical recent submission already exists.' },
       };
     }
   }
 
-  if (formIoSubmissionId) {
-    const { data: existingLead } = await supabaseAdmin
+  if (formIoSubmissionId && trusted) {
+    const { data: existingLead, error: existingError } = await supabaseAdmin
       .from('contact_leads')
       .select('id, created_at')
       .eq('account_id', account.id)
       .contains('metadata', { form_io: { submission_id: formIoSubmissionId } })
       .maybeSingle();
 
+    if (existingError) return { error: 'Submission temporarily unavailable. Please try again.', status: 503 };
     if (existingLead) {
       return {
         success: true,
         duplicate: true,
-        leadId: existingLead.id,
-        createdAt: existingLead.created_at,
         emailNotification: { sent: false, reason: 'Form.io submission was already imported.' },
       };
     }
   }
 
+  // Only reuse fingerprints from previously auto-quarantined records in this
+  // same tenant. Manually flagged records may be genuine; never learn from them.
+  if (screening.fingerprint && !screening.reasons.length) {
+    const { data: matches, error } = await supabaseAdmin.from('contact_leads')
+      .select('id').eq('account_id', account.id).eq('status', 'spam')
+      .eq('metadata->spam_shield->>fingerprint', screening.fingerprint)
+      .gte('created_at', new Date(Date.now() - CAMPAIGN_WINDOW_MS).toISOString()).limit(1);
+    if (error) console.error('Spam campaign lookup unavailable.');
+    else if (matches?.length) screening.reasons.push('repeat_spam_campaign');
+  }
+  const quarantined = screening.reasons.length > 0;
+
   const lead = {
     account_id: account.id,
     source,
+    status: quarantined ? 'spam' : 'new',
     contact_name: contactName,
     email,
     phone: phone || null,
@@ -354,11 +414,15 @@ async function saveLead(body, req) {
     message: message || null,
     consent_to_contact: Boolean(consentToContact),
     metadata: {
-      ip_hash: ipHash,
+      ...(ipHash ? { ip_hash: ipHash } : {}),
       user_agent: req.headers.get('user-agent'),
       referer: req.headers.get('referer'),
-      form_io: formIoSubmissionId ? { submission_id: formIoSubmissionId } : null,
-      raw_submission: ['form_io', 'formspree'].includes(source) ? rawData : undefined,
+      form_io: formIoSubmissionId && trusted ? { submission_id: formIoSubmissionId } : null,
+      // Do not persist raw request bodies (including verification tokens).
+      ...(quarantined ? { spam_shield: { version: SPAM_SHIELD_VERSION, reasons: screening.reasons,
+        // Do not learn from a malformed field alone: a real visitor may retry.
+        ...(screening.fingerprint && screening.reasons.some(reason => ['unsolicited_sales_pitch', 'unrelated_promotion', 'repeat_spam_campaign'].includes(reason))
+          ? { fingerprint: screening.fingerprint } : {}) } } : {}),
     },
   };
 
@@ -369,9 +433,15 @@ async function saveLead(body, req) {
     .single();
 
   if (leadError) {
-    return { error: leadError.message, status: 500 };
+    console.error('Lead insert failed.');
+    return { error: 'Unable to save submission. Please try again.', status: 503 };
   }
 
+  if (quarantined) {
+    // Saved to the existing Spam view; no customer/owner notification.
+    return { success: true, leadId: savedLead.id, createdAt: savedLead.created_at,
+      emailNotification: { sent: false, reason: 'No notification was sent.' } };
+  }
   const relatedBusiness = account.business_profiles;
   const business = (Array.isArray(relatedBusiness) ? relatedBusiness[0] : relatedBusiness) ?? {};
   let emailNotification = { sent: false, reason: 'No business contact email found.' };
@@ -395,32 +465,43 @@ async function saveLead(body, req) {
 export async function POST(req) {
   try {
     const body = await parseLeadRequest(req);
-    if (!validateWebhookSecret(req, body)) {
+    const trusted = trustedWebhook(req);
+    const wrapped = Array.isArray(body) || (isObject(body) && (body.data !== undefined
+      || body.submissions !== undefined || body.items !== undefined));
+    const submissions = getSubmissions(body);
+    const isBatch = Array.isArray(body) || (isObject(body) && [body.submissions, body.items, body.data].some(Array.isArray));
+    // Bulk imports are privileged even when a caller supplies only one item.
+    // Preserve existing single provider webhook while its integration is verified.
+    if ((isBatch || (wrapped && clean(process.env.LEAD_WEBHOOK_SECRET))) && !trusted) {
       return json({ error: 'Invalid webhook credentials.' }, 401);
     }
-    const submissions = getSubmissions(body);
+    if (!submissions.length || submissions.length > MAX_BATCH_SIZE || submissions.some(item => !isObject(item))) {
+      return json({ error: 'Invalid submission format or batch size.' }, 400);
+    }
 
     if (submissions.length > 1) {
       const results = [];
 
       for (const submission of submissions) {
-        results.push(await saveLead(submission, req));
+        results.push(await saveLead(submission, req, trusted));
       }
 
       const failed = results.filter(result => result.error);
       return json({
         success: failed.length === 0,
-        imported: results.filter(result => result.success && !result.duplicate).length,
+        imported: results.filter(result => result.success && !result.duplicate && !result.filtered).length,
         duplicates: results.filter(result => result.duplicate).length,
         failed: failed.length,
         results,
       }, failed.length ? 207 : 200);
     }
 
-    const result = await saveLead(submissions[0], req);
+    const result = await saveLead(submissions[0], req, trusted);
     return json(result, result.status ?? 200);
   } catch (error) {
-    return json({ error: 'Failed to capture contact lead.' }, 500);
+    if (error.status === 400 || error.status === 413) return json({ error: error.message }, error.status);
+    console.error('Lead intake failed.');
+    return json({ error: 'Failed to capture contact lead. Please try again.' }, 500);
   }
 }
 
