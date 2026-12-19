@@ -202,6 +202,50 @@ async function main() {
     verification.action='contact_lead';verification.success=false;rejected(await post(payload),400);
     verificationError=true;rejected(await post(payload),503);
   });
+  // Contract tests based on the actual deployed sites, not the obsolete
+  // Formspree markup. All data is synthetic and the database/email are mocked.
+  function zigForm(overrides = {}) {
+    const data = new FormData();
+    for (const [name, value] of Object.entries({
+      source:'website', interests:'On-Site BBQ Smoker, Custom Menu',
+      form_started_at:String(Date.now()-5000), fax_number:'',
+      firstName:'Preview', lastName:'Customer', email:'preview@example.com',
+      phone:'555-0100', event_type:'Backyard BBQ', guest_count:'50–100',
+      event_date:'2027-01-10', service_style:'', message:'We need catering for a family cookout.',
+      consentToContact:'on', ...overrides,
+    })) data.set(name,value);
+    return route.POST(new Request('https://www.gizops.com/api/contact-leads?accountSlug=zigs-kitchen',{
+      method:'POST',headers:{Accept:'application/json',Origin:'https://zigskitchen.com'},body:data,
+    }));
+  }
+  await test('live Zig multipart contract, query account slug, optional service style', async()=>{
+    const r=await zigForm(); assert.equal(r.status,200); assert.equal((await r.json()).success,true); active();
+    assert.equal(saved[0].account_id,'zigs-id'); assert.equal(saved[0].contact_name,'Preview Customer');
+    assert.equal(saved[0].consent_to_contact,true); assert.match(saved[0].message,/Guest count: 50–100/);
+    assert.match(saved[0].message,/Interested in: On-Site BBQ Smoker, Custom Menu/);
+  });
+  await test('live Zig multipart pitch with valid selections quarantines without a notification', async()=>{
+    const r=await zigForm({guest_count:'100–200',service_style:'Drop-Off / Delivery',message:'Our team offers lead generation services and can help your business get more customers.'});
+    assert.equal(r.status,200); assert.equal((await r.json()).success,true); spam('unsolicited_sales_pitch');
+  });
+  await test('live Zig multipart empty required selections are held for review', async()=>{
+    for(const fields of [{event_type:''},{guest_count:''}]) {
+      saved=[];sent=[];
+      const r=await zigForm(fields); assert.equal(r.status,200); spam('invalid_catering_selection');
+    }
+  });
+  await test('live ACIRE JSON contact form preserves consent and selected service', async()=>{
+    const r=await post({}, {body:JSON.stringify({
+      accountSlug:'acire-innovations-inc', source:'website', contactName:'Preview Customer',
+      email:'preview@example.com', companyName:'Example business',phone:'',
+      serviceInterest:'Website design & development',
+      message:'I need help with a secure website and customer inquiry form.',
+      fax_number:'', consentToContact:true, form_started_at:Date.now()-5000,
+    }),headers:{Origin:'https://www.acireinnovationsinc.com'}});
+    assert.equal(r.status,200);active();assert.equal(saved[0].account_id,'acire-id');
+    assert.equal(saved[0].service_interest,'Website design & development');
+    assert.equal(saved[0].consent_to_contact,true);
+  });
   await test('configured Turnstile cannot be bypassed by source flag or unsigned wrapper',async()=>{
     process.env.LEAD_TURNSTILE_HOSTS=JSON.stringify({'zigs-kitchen':['zigskitchen.com']});process.env.LEAD_TURNSTILE_SECRET='test-secret';
     rejected(await post({...catering,source:'import'}),400);
