@@ -85,3 +85,33 @@ using (exists (
 ));
 -- No INSERT/UPDATE/DELETE policies for recurring_invoice_runs:
 -- only the privileged server worker can create or update delivery attempts.
+
+-- Atomic claim: exactly one worker may take a due schedule.
+-- A claimed run is NOT automatically retried, because email delivery can
+-- succeed even when the response is lost. Admin reconciliation is required.
+create or replace function public.claim_due_recurring_invoice()
+returns table(run_id uuid, schedule_id uuid, scheduled_date date)
+language plpgsql security definer set search_path = public
+as $$
+declare s public.recurring_invoice_schedules%rowtype;
+declare r_id uuid;
+begin
+  if auth.role() <> 'service_role' then
+    raise exception 'Service role only';
+  end if;
+  select * into s from public.recurring_invoice_schedules
+  where status = 'active' and next_run_date <= current_date
+  order by next_run_date, id
+  for update skip locked limit 1;
+  if not found then return; end if;
+  insert into public.recurring_invoice_runs(schedule_id, scheduled_date, status, attempt_count)
+  values (s.id, s.next_run_date, 'processing', 1)
+  on conflict (schedule_id, scheduled_date) do nothing
+  returning id into r_id;
+  if r_id is null then return; end if;
+  -- Stop this schedule being claimed again until the worker completes.
+  update public.recurring_invoice_schedules set status = 'paused', updated_at = now() where id = s.id;
+  return query select r_id, s.id, s.next_run_date;
+end $$;
+revoke all on function public.claim_due_recurring_invoice() from public, anon, authenticated;
+grant execute on function public.claim_due_recurring_invoice() to service_role;
